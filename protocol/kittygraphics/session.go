@@ -230,6 +230,156 @@ func (s *Session) AbortPendingUpload() {
 	s.upload = nil
 }
 
+// PrunePlacements removes scrolled-off placements from both the scene and the
+// session's protocol maps, and removes any assets left with no remaining
+// placements after those removals.
+func (s *Session) PrunePlacements(ids []graphics.PlacementID) {
+	if s == nil || s.scene == nil || len(ids) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	snapshot := s.scene.Snapshot()
+	pruneSet := make(map[graphics.PlacementID]struct{}, len(ids))
+	candidateAssets := make(map[graphics.AssetID]struct{}, len(ids))
+	operations := make([]graphics.Operation, 0, len(ids))
+	for _, id := range ids {
+		if _, dup := pruneSet[id]; dup {
+			continue
+		}
+		placement, ok := snapshot.Placement(id)
+		if !ok {
+			continue
+		}
+		pruneSet[id] = struct{}{}
+		candidateAssets[placement.AssetID()] = struct{}{}
+		operations = append(operations, graphics.Operation{
+			Kind:        graphics.OperationRemovePlacement,
+			PlacementID: id,
+		})
+	}
+	if len(operations) == 0 {
+		return
+	}
+	if err := s.scene.ApplyOperations(operations); err != nil {
+		return
+	}
+	for key, mapped := range s.placements {
+		if _, pruned := pruneSet[mapped]; pruned {
+			delete(s.placements, key)
+		}
+	}
+	after := s.scene.Snapshot()
+	stillReferenced := make(map[graphics.AssetID]struct{}, len(candidateAssets))
+	for _, placement := range after.Placements() {
+		if _, tracked := candidateAssets[placement.AssetID()]; tracked {
+			stillReferenced[placement.AssetID()] = struct{}{}
+		}
+	}
+	for assetID := range candidateAssets {
+		if _, used := stillReferenced[assetID]; used {
+			continue
+		}
+		if err := s.scene.RemoveAssetCascade(assetID); err == nil {
+			s.removeMappingsForAsset(assetID)
+		}
+	}
+}
+
+func isBudgetError(err error) bool {
+	return errorsIs(err, graphics.ErrTooManyAssets) ||
+		errorsIs(err, graphics.ErrEncodedBudget) ||
+		errorsIs(err, graphics.ErrDecodedPixelBudget)
+}
+
+// evictForBudget frees oldest off-screen assets (first those whose placements
+// have all scrolled above row 0, then unplaced assets) when doing so allows a
+// new asset to fit within both session and scene limits. Visible placements
+// (Bottom > 0) are never evicted, and if eviction cannot satisfy the budget,
+// nothing is removed.
+func (s *Session) evictForBudget(needAssets, needBytes, needPixels uint64, exclude graphics.AssetID) bool {
+	if s.scene == nil {
+		return false
+	}
+	sceneLimits := s.scene.Limits()
+	maxAssets := sceneLimits.MaxAssets
+	if s.limits.MaxImages < maxAssets {
+		maxAssets = s.limits.MaxImages
+	}
+	if needBytes > sceneLimits.MaxEncodedBytesPerAsset || needBytes > sceneLimits.MaxEncodedBytes ||
+		needPixels > sceneLimits.MaxDecodedPixelsPerAsset || needPixels > sceneLimits.MaxDecodedPixels ||
+		needAssets > maxAssets {
+		return false
+	}
+
+	snapshot := s.scene.Snapshot()
+	usage := snapshot.Usage()
+	if exclude.Valid() {
+		if replaced, ok := snapshot.Asset(exclude); ok {
+			usage.Assets--
+			usage.EncodedBytes -= replaced.EncodedSize()
+			usage.DecodedPixels -= replaced.DecodedPixels()
+		}
+	}
+	fits := func(u graphics.Usage) bool {
+		return u.Assets+needAssets <= maxAssets &&
+			u.EncodedBytes+needBytes <= sceneLimits.MaxEncodedBytes &&
+			u.DecodedPixels+needPixels <= sceneLimits.MaxDecodedPixels
+	}
+	if fits(usage) {
+		return true
+	}
+
+	hasVisible := make(map[graphics.AssetID]bool)
+	hasAnyPlacement := make(map[graphics.AssetID]bool)
+	for _, placement := range snapshot.Placements() {
+		aid := placement.AssetID()
+		hasAnyPlacement[aid] = true
+		if bottom, valid := placement.Destination().Bottom(); !valid || bottom > 0 {
+			hasVisible[aid] = true
+		}
+	}
+
+	assets := snapshot.Assets() // oldest-first by AssetID
+	var victims []graphics.AssetID
+	sim := usage
+	// Pass 1: evict scrolled-off assets (all placements above row 0).
+	// Pass 2: evict unplaced assets (e.g. retained after a full-screen clear).
+	for pass := range 2 {
+		for _, asset := range assets {
+			if fits(sim) {
+				break
+			}
+			aid := asset.ID()
+			if aid == exclude || hasVisible[aid] {
+				continue
+			}
+			if pass == 0 && !hasAnyPlacement[aid] {
+				continue
+			}
+			if pass == 1 && hasAnyPlacement[aid] {
+				continue
+			}
+			victims = append(victims, aid)
+			sim.Assets--
+			sim.EncodedBytes -= asset.EncodedSize()
+			sim.DecodedPixels -= asset.DecodedPixels()
+		}
+		if fits(sim) {
+			break
+		}
+	}
+	if !fits(sim) {
+		return false
+	}
+	for _, aid := range victims {
+		if err := s.scene.RemoveAssetCascade(aid); err == nil {
+			s.removeMappingsForAsset(aid)
+		}
+	}
+	return true
+}
+
 func (s *Session) apply(command Command) ([][]byte, *Mutation, error) {
 	c := command.Controls
 	action := c.Action
@@ -351,7 +501,9 @@ func (s *Session) commitUpload(value upload, display bool) ([][]byte, *Mutation,
 		replacing = false
 	}
 	if !replacing && s.scene.Usage().Assets >= s.limits.MaxImages {
-		return s.failure(value.controls, value.imageID, graphics.ErrTooManyAssets)
+		if !s.evictForBudget(1, uint64(len(decoded)), uint64(width)*uint64(height), graphics.AssetID{}) {
+			return s.failure(value.controls, value.imageID, graphics.ErrTooManyAssets)
+		}
 	}
 	if replacing && display {
 		// Validate the prospective placement before replacing the asset. A
@@ -362,22 +514,24 @@ func (s *Session) commitUpload(value upload, display bool) ([][]byte, *Mutation,
 		}
 	}
 	var assetID graphics.AssetID
+	blob := graphics.AssetBlob{
+		Encoded: decoded,
+		Format:  assetFormat(format),
+		Width:   width,
+		Height:  height,
+	}
 	if replacing {
 		// Scene replacement is copy-on-write: a rejected new asset leaves the
 		// old asset and every placement that references it untouched.
-		assetID, err = s.scene.ReplaceAssetOwned(old, graphics.AssetBlob{
-			Encoded: decoded,
-			Format:  assetFormat(format),
-			Width:   width,
-			Height:  height,
-		})
+		assetID, err = s.scene.ReplaceAssetOwned(old, blob)
+		if isBudgetError(err) && s.evictForBudget(0, uint64(len(decoded)), uint64(width)*uint64(height), old) {
+			assetID, err = s.scene.ReplaceAssetOwned(old, blob)
+		}
 	} else {
-		assetID, err = s.scene.AddAssetOwned(graphics.AssetBlob{
-			Encoded: decoded,
-			Format:  assetFormat(format),
-			Width:   width,
-			Height:  height,
-		})
+		assetID, err = s.scene.AddAssetOwned(blob)
+		if isBudgetError(err) && s.evictForBudget(1, uint64(len(decoded)), uint64(width)*uint64(height), graphics.AssetID{}) {
+			assetID, err = s.scene.AddAssetOwned(blob)
+		}
 	}
 	if err != nil {
 		return s.failure(value.controls, value.imageID, err)

@@ -3,6 +3,7 @@ package vt
 import (
 	"bytes"
 	"encoding/base64"
+	"fmt"
 	"image"
 	"image/png"
 	"math"
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	"bnema.dev/vev-vt/graphics"
+	"bnema.dev/vev-vt/protocol/kittygraphics"
 	"github.com/stretchr/testify/require"
 )
 
@@ -540,4 +542,95 @@ func TestScreenKittyCellScaledPlacementScrollsWithRegion(t *testing.T) {
 			require.Equal(t, tt.explicitR, after[0].ExplicitRows())
 		})
 	}
+}
+
+func TestScreenKittyScrollbackPrunesGraphicsPastHistoryLimit(t *testing.T) {
+	tests := []struct {
+		name           string
+		historyMaxRows int
+		scrollLines    int
+		wantAssets     uint64
+		wantPlacements uint64
+	}{
+		{
+			name:           "retained while still inside history window",
+			historyMaxRows: 10,
+			scrollLines:    6,
+			wantAssets:     1,
+			wantPlacements: 1,
+		},
+		{
+			name:           "pruned once scrolled past history window",
+			historyMaxRows: 10,
+			scrollLines:    15,
+			wantAssets:     0,
+			wantPlacements: 0,
+		},
+		{
+			name:           "pruned immediately on screen without history",
+			historyMaxRows: 0,
+			scrollLines:    4,
+			wantAssets:     0,
+			wantPlacements: 0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var screen *Screen
+			if tt.historyMaxRows > 0 {
+				screen = NewScreenWithHistory(10, 4, HistoryConfig{MaxRows: tt.historyMaxRows, ChunkRows: 4})
+			} else {
+				screen = NewScreen(10, 4)
+			}
+			screen.SetGeometry(Geometry{Cols: 10, Rows: 4, PixelWidth: 100, PixelHeight: 80})
+			// Place a 1x1-cell image on row 1 (Y=0..20).
+			screen.Write([]byte("\x1b[1;1H\x1b_Ga=T,i=1,f=24,s=1,v=1,c=1,r=1,C=1;AAAA\x1b\\"))
+			require.Equal(t, uint64(1), screen.GraphicsSnapshot().Usage().Placements)
+
+			screen.Write([]byte("\x1b[4;1H" + strings.Repeat("\n", tt.scrollLines)))
+			usage := screen.GraphicsSnapshot().Usage()
+			require.Equal(t, tt.wantAssets, usage.Assets)
+			require.Equal(t, tt.wantPlacements, usage.Placements)
+		})
+	}
+}
+
+func TestScreenKittyScrollbackEvictsOffscreenAssetsOnBudgetPressure(t *testing.T) {
+	screen := NewScreenWithHistory(10, 4, HistoryConfig{MaxRows: 1000, ChunkRows: 16})
+	screen.SetGeometry(Geometry{Cols: 10, Rows: 4, PixelWidth: 100, PixelHeight: 80})
+
+	// Seed a tight graphics scene budget so we can test eviction without large allocations.
+	screen.graphics = &screenGraphicsState{
+		scene: graphics.NewScene(graphics.Limits{
+			MaxAssets:                4,
+			MaxEncodedBytes:          24,
+			MaxDecodedPixels:         8,
+			MaxEncodedBytesPerAsset:  12,
+			MaxDecodedPixelsPerAsset: 4,
+		}),
+	}
+	screen.graphics.kitty = kittygraphics.NewSession(screen.graphics.scene)
+
+	var responses []string
+	screen.OnResponse = func(b []byte) { responses = append(responses, string(b)) }
+
+	payload := base64.RawStdEncoding.EncodeToString(make([]byte, 2*2*3)) // 12 bytes, 4 pixels
+	// Upload 3 images (each 12 bytes, 4 pixels) scrolling each off-screen into history (Y < 0).
+	// Total budget fits only 2 images (24 bytes, 8 pixels), so image #3 must evict #1, and #4 evicts #2.
+	for i := 1; i <= 4; i++ {
+		cmd := fmt.Sprintf("\x1b[1;1H\x1b_Ga=T,i=%d,f=24,s=2,v=2,c=1,r=1,C=1;%s\x1b\\", i, payload)
+		screen.Write([]byte(cmd))
+		if i < 4 {
+			screen.Write([]byte("\x1b[4;1H\n\n"))
+		}
+	}
+
+	require.Equal(t, []string{
+		"\x1b_Gi=1;OK\x1b\\",
+		"\x1b_Gi=2;OK\x1b\\",
+		"\x1b_Gi=3;OK\x1b\\",
+		"\x1b_Gi=4;OK\x1b\\",
+	}, responses)
+	visible := screen.GraphicsSnapshot().VisiblePixelFragments(graphics.PixelRect{Width: 100, Height: 80})
+	require.Len(t, visible, 1, "newest live screenshot must remain visible after evicting scrolled-off history")
 }

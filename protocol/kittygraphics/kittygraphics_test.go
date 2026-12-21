@@ -750,3 +750,77 @@ func TestDeriveCells(t *testing.T) {
 		})
 	}
 }
+
+func TestSessionEvictsOffscreenAndUnplacedAssetsUnderBudget(t *testing.T) {
+	t.Run("evicts scrolled-off asset before rejecting new upload", func(t *testing.T) {
+		scene := graphics.NewScene(graphics.Limits{
+			MaxAssets:                2,
+			MaxEncodedBytes:          6,
+			MaxDecodedPixels:         2,
+			MaxEncodedBytesPerAsset:  3,
+			MaxDecodedPixelsPerAsset: 1,
+		})
+		session := NewSession(scene)
+		payload := base64.RawStdEncoding.EncodeToString([]byte{1, 2, 3})
+
+		// Image 1 placed on screen, then scrolled completely above row 0.
+		if _, err := session.Feed([]byte("\x1b_Ga=T,i=1,f=24,s=1,v=1;" + payload + "\x1b\\")); err != nil {
+			t.Fatalf("upload 1: %v", err)
+		}
+		p1 := scene.Snapshot().Placements()[0]
+		offscreen := p1.Spec()
+		offscreen.Destination.Y = -20
+		if err := scene.UpdatePlacement(p1.ID(), offscreen); err != nil {
+			t.Fatalf("scroll 1: %v", err)
+		}
+
+		// Image 2 placed on screen (visible).
+		if _, err := session.Feed([]byte("\x1b_Ga=T,i=2,f=24,s=1,v=1;" + payload + "\x1b\\")); err != nil {
+			t.Fatalf("upload 2: %v", err)
+		}
+
+		// Image 3 must evict scrolled-off image 1 and keep visible image 2.
+		if _, err := session.Feed([]byte("\x1b_Ga=T,i=3,f=24,s=1,v=1;" + payload + "\x1b\\")); err != nil {
+			t.Fatalf("upload 3 should evict off-screen image 1: %v", err)
+		}
+		if _, ok := session.Image(1); ok {
+			t.Fatalf("image 1 should have been evicted")
+		}
+		if _, ok := session.Image(2); !ok {
+			t.Fatalf("visible image 2 must not be evicted")
+		}
+		if _, ok := session.Image(3); !ok {
+			t.Fatalf("image 3 should be present")
+		}
+
+		// Image 4 must fail because both remaining images (2 and 3) are visible.
+		if _, err := session.Feed([]byte("\x1b_Ga=T,i=4,f=24,s=1,v=1;" + payload + "\x1b\\")); !errors.Is(err, graphics.ErrTooManyAssets) && !errors.Is(err, graphics.ErrEncodedBudget) {
+			t.Fatalf("upload 4 err = %v, want budget error when all assets are visible", err)
+		}
+	})
+
+	t.Run("evicts unplaced assets left after d=a clear", func(t *testing.T) {
+		scene := graphics.NewScene(graphics.Limits{
+			MaxAssets:                1,
+			MaxEncodedBytes:          3,
+			MaxDecodedPixels:         1,
+			MaxEncodedBytesPerAsset:  3,
+			MaxDecodedPixelsPerAsset: 1,
+		})
+		session := NewSession(scene)
+		payload := base64.RawStdEncoding.EncodeToString([]byte{1, 2, 3})
+
+		if _, err := session.Feed([]byte("\x1b_Ga=T,i=1,f=24,s=1,v=1;" + payload + "\x1b\\")); err != nil {
+			t.Fatalf("upload 1: %v", err)
+		}
+		if _, err := session.Feed([]byte("\x1b_Ga=d,d=a\x1b\\")); err != nil {
+			t.Fatalf("clear placements: %v", err)
+		}
+		if _, err := session.Feed([]byte("\x1b_Ga=T,i=2,f=24,s=1,v=1;" + payload + "\x1b\\")); err != nil {
+			t.Fatalf("upload 2 after clear should evict unplaced image 1: %v", err)
+		}
+		if _, ok := session.Image(2); !ok {
+			t.Fatalf("image 2 should be present")
+		}
+	})
+}

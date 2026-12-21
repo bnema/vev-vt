@@ -173,9 +173,15 @@ func (s *Screen) scrollGraphicsRegion(top, bottom, rows int) {
 	}
 	delta := int64(rows) * int64(cellHeight)
 	fullScreen := top == 0 && bottom == s.frame.Height-1
+	pruneScrollback := fullScreen && rows < 0
+	minBottomY := int64(0)
+	if pruneScrollback {
+		minBottomY = s.graphicsScrollbackFloorY(cellHeight, -rows)
+	}
 	snapshot := s.graphics.scene.Snapshot()
 	placements := snapshot.Placements()
 	operations := make([]graphics.Operation, 0, len(placements))
+	var pruneIDs []graphics.PlacementID
 	for _, placement := range placements {
 		destination := placement.Destination()
 		if !fullScreen {
@@ -193,7 +199,12 @@ func (s *Screen) scrollGraphicsRegion(top, bottom, rows int) {
 			continue
 		}
 		destination.Y += delta
-		if _, valid := destination.Bottom(); !valid {
+		end, valid := destination.Bottom()
+		if !valid {
+			continue
+		}
+		if pruneScrollback && end <= minBottomY {
+			pruneIDs = append(pruneIDs, placement.ID())
 			continue
 		}
 		spec := placement.Spec()
@@ -205,6 +216,33 @@ func (s *Screen) scrollGraphicsRegion(top, bottom, rows int) {
 			panic(fmt.Errorf("scroll graphics placements: %w", err))
 		}
 	}
+	if len(pruneIDs) != 0 && s.graphics.kitty != nil {
+		s.graphics.kitty.PrunePlacements(pruneIDs)
+	}
+}
+
+// graphicsScrollbackFloorY returns the lowest pixel Y that can still be reached
+// by copy-mode/scrollback after scrolling up by addedRows. Placements whose
+// bottom edge falls at or above this floor can no longer be viewed.
+func (s *Screen) graphicsScrollbackFloorY(cellHeight, addedRows int) int64 {
+	if s.alternate != nil || s.history == nil {
+		return 0
+	}
+	limits := s.history.Limits()
+	if limits.MaxRows == 0 && limits.MaxBytes == 0 {
+		return 0
+	}
+	retainedRows := s.history.Len() + addedRows
+	if limits.MaxRows > 0 && retainedRows > limits.MaxRows {
+		retainedRows = limits.MaxRows
+	}
+	if retainedRows <= 0 {
+		return 0
+	}
+	if int64(retainedRows) > math.MaxInt64/int64(cellHeight) {
+		return math.MinInt64
+	}
+	return -int64(retainedRows) * int64(cellHeight)
 }
 
 func (s *Screen) normalizedRegion(top, bottom int) (int, int, bool) {
