@@ -1,5 +1,8 @@
 # vev-vt
 
+> [!IMPORTANT]
+> **Deprecated: use [`bnema.dev/libnefer/vt`](https://git.bnema.dev/libnefer).** The terminal engine is `bnema.dev/libnefer/vt`, with the same packages inside. This module gets no more changes; its published versions stay available.
+
 A Go library for reading terminal output and keeping track of what should appear
 on screen. It powers [vev](https://github.com/bnema/vev).
 

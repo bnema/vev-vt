@@ -1,3 +1,4 @@
+// Deprecated: use bnema.dev/libnefer/vt.
 module bnema.dev/vev-vt
 
 go 1.27
